@@ -7,6 +7,7 @@ import 'package:flutter_thermal_printer/flutter_thermal_printer.dart';
 import 'package:flutter_thermal_printer/utils/printer.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'epson_epos_service.dart';
+import '../../../core/utils/print_log_helper.dart';
 
 /// Servicio de impresión térmica POS vía USB.
 /// Detecta automáticamente si hay una impresora Epson (vendor 0x04B8) y usa
@@ -271,7 +272,11 @@ class PrinterService {
     bool isReprint = false,
     dynamic context,
   }) async {
-    bool? success = await _printTicketInternal(
+    // Un solo intento: reintentar después de un envío fallido puede duplicar el
+    // tiquete si la impresora sí lo recibió. Los reintentos seguros (antes de
+    // enviar datos) los hace el lado nativo; si falla, se reimprime desde Recaudo.
+    final sw = Stopwatch()..start();
+    final success = await _printTicketInternal(
       transactionId: transactionId,
       amount: amount,
       qrData: qrData,
@@ -283,22 +288,9 @@ class PrinterService {
       isReprint: isReprint,
       context: context,
     );
-    if (success == false) {
-      print('DEBUG: Fallo primer intento, reintentando en 500ms...');
-      await Future.delayed(const Duration(milliseconds: 500));
-      success = await _printTicketInternal(
-        transactionId: transactionId,
-        amount: amount,
-        qrData: qrData,
-        cashierName: cashierName,
-        cashierCode: cashierCode,
-        posLocationId: posLocationId,
-        branchName: branchName,
-        productName: productName,
-        isReprint: isReprint,
-        context: context,
-      );
-    }
+    await PrintLogHelper.logPrintAttempt(
+        transactionId, success, sw.elapsedMilliseconds,
+        isReprint: isReprint);
     return success;
   }
 

@@ -4,6 +4,7 @@ import 'package:dio/io.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../constants/api_constants.dart';
 import '../storage/local_storage_repository.dart';
+import 'dns_guard.dart';
 
 // Proveedor global para inyectar el LocalStorageRepository en donde se necesite
 final localStorageProvider = Provider<LocalStorageRepository>((ref) {
@@ -67,6 +68,25 @@ class AuthInterceptor extends Interceptor {
 
     // DEBUG: Imprimir la petición completa resuelta por Dio
     print('DEBUG DIO REQ: [${options.method}] ${options.uri.toString()}');
+
+    // Sin internet real las búsquedas DNS se cuelgan y se acumulan, ocupando los
+    // hilos de E/S que también usan los archivos. Una sola búsqueda por servidor
+    // a la vez: si hay una pendiente, la petición falla de inmediato.
+    try {
+      await DnsGuard.resolve(options.uri.host);
+    } catch (e) {
+      print('DEBUG DIO DNS: ${options.uri.host} -> $e');
+      handler.reject(
+        DioException(
+          requestOptions: options,
+          type: DioExceptionType.connectionError,
+          error: e,
+          message: 'DNS no disponible',
+        ),
+        true,
+      );
+      return;
+    }
 
     super.onRequest(options, handler);
   }

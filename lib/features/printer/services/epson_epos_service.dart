@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'package:flutter/services.dart';
 import '../../../core/utils/currency_formatter.dart';
+import '../../../core/utils/print_log_helper.dart';
 
 class EpsonEposService {
   static const MethodChannel _channel = MethodChannel('co.Juana.epson_printer');
@@ -32,6 +33,7 @@ class EpsonEposService {
       final result = await _channel.invokeMethod<bool>('printBytes', {'bytes': bytes});
       return result ?? false;
     } on PlatformException catch (e) {
+      await PrintLogHelper.logPrintError(e.code, e.message ?? '');
       if (e.code == 'NO_PERMISSION') return null;
       print("Error printBytes [${e.code}]: ${e.message}");
       return false;

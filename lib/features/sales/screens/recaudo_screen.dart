@@ -275,7 +275,27 @@ class _RecaudoScreenState extends ConsumerState<RecaudoScreen> {
     );
   }
 
+  // Evita mandar dos impresiones a la vez por tocar IMPRIMIR varias veces
+  bool _isPrinting = false;
+
   Future<void> _handlePrint(Map<String, dynamic> sale) async {
+    if (_isPrinting) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(
+            content: Text('Espere, hay una impresión en curso'),
+            backgroundColor: Colors.orange));
+      return;
+    }
+    _isPrinting = true;
+    try {
+      await _handlePrintInner(sale);
+    } finally {
+      _isPrinting = false;
+    }
+  }
+
+  Future<void> _handlePrintInner(Map<String, dynamic> sale) async {
     showDialog(
       context: context,
       barrierDismissible: false,

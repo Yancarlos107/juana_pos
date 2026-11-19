@@ -154,9 +154,27 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     );
   }
 
+  // Evita procesar/imprimir dos carritos a la vez (los tiquetes se mezclaban y
+  // competían por el USB de la impresora)
+  bool _isProcessingSales = false;
+
   void _processCartSales() async {
     if (_cart.isEmpty) return;
     if (_cartTotalItems > _maxCartItems) return;
+    if (_isProcessingSales) {
+      _showSnackBar('Espere, se está imprimiendo la venta anterior',
+          Icons.hourglass_top, Colors.orange);
+      return;
+    }
+    _isProcessingSales = true;
+    try {
+      await _processCartSalesInner();
+    } finally {
+      _isProcessingSales = false;
+    }
+  }
+
+  Future<void> _processCartSalesInner() async {
 
     // 1. Clonar el carrito para procesarlo en segundo plano
     final cartCopy = Map<Product, int>.from(_cart);
@@ -187,6 +205,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     }
 
     int successfulPrints = 0;
+    bool printingEnabled = isPrinterConnected;
+    int failedPrints = 0;
 
     final user = ref.read(authProvider).user;
     if (user == null) {
@@ -209,7 +229,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           final result = qrState.result!;
           successfulPrints++;
 
-          if (isPrinterConnected) {
+          if (!printingEnabled) {
+            if (isPrinterConnected) failedPrints++;
+          } else {
             final pmrLabel = (product.pmr) ? ' [PMR]' : '';
             final storage = ref.read(localStorageProvider);
             final posName = await storage.getPosLocationName();
@@ -223,7 +245,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             final cashierName = ref.read(authProvider).user?.name ?? 'Operador';
             final cashierCode = (ref.read(authProvider).user?.email ?? '01').split('@').first;
 
-            bool? printResult = await ref.read(printerServiceProvider).printTicket(
+            // Un solo intento (sin reintentos que puedan duplicar el tiquete)
+            final printResult = await ref.read(printerServiceProvider).printTicket(
                   transactionId: serialNumber,
                   amount: product.value,
                   qrData: result.qrCode,
@@ -233,20 +256,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                   branchName: branchName,
                   productName: '${product.productName}$pmrLabel',
                 );
-                
+
             if (printResult != true) {
-              // Reintento automático si el hardware USB estaba "dormido" o tomó tiempo en inicializarse la primera vez
-              await Future.delayed(const Duration(milliseconds: 1500));
-              printResult = await ref.read(printerServiceProvider).printTicket(
-                    transactionId: serialNumber,
-                    amount: product.value,
-                    qrData: result.qrCode,
-                    cashierName: cashierName,
-                    cashierCode: cashierCode,
-                    posLocationId: posLocationId,
-                    branchName: branchName,
-                    productName: '${product.productName}$pmrLabel',
-                  );
+              // Si la impresora falla, no se insiste con el resto del carrito
+              // (cada fallo puede tardar varios segundos): las ventas quedan
+              // registradas y se imprimen desde Recaudo
+              printingEnabled = false;
+              failedPrints++;
             }
 
             if (printResult == true) {
@@ -267,6 +283,13 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           return; // Stop on error
         }
       }
+    }
+
+    if (failedPrints > 0 && mounted) {
+      _showSnackBar(
+          '$failedPrints tiquete(s) no se imprimieron. Imprímalos desde Recaudo',
+          Icons.print_disabled,
+          Colors.redAccent);
     }
 
     _loadBalance();

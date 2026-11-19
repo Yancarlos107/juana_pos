@@ -13,7 +13,19 @@ class DeviceUtils {
         m == 'FF:FF:FF:FF:FF:FF';
   }
 
+  // Caché en memoria: evita leer /sys en cada venta (las lecturas de archivo
+  // comparten hilos con el DNS y pueden quedar en cola sin internet)
+  static String? _memoryMac;
+  static bool _systemReadAttempted = false;
+
   static Future<String?> getMacAddress() async {
+    if (_memoryMac != null) return _memoryMac;
+    final mac = await _readMacAddress();
+    if (mac != null) _memoryMac = mac;
+    return mac;
+  }
+
+  static Future<String?> _readMacAddress() async {
     // 1. Devolver el valor persistido si existe — inmune a la interfaz bajando
     //    durante activación de Device Owner / kiosk mode en Android 7
     try {
@@ -22,7 +34,9 @@ class DeviceUtils {
       if (cached != null && cached.isNotEmpty) return cached;
     } catch (_) {}
 
-    // 2. Leer del sistema (solo en el primer arranque exitoso)
+    // 2. Leer del sistema (solo en el primer arranque exitoso), una vez por ejecución
+    if (_systemReadAttempted) return null;
+    _systemReadAttempted = true;
     String? mac;
     try {
       final wlanFile = File('/sys/class/net/wlan0/address');

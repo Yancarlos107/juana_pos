@@ -39,75 +39,145 @@ class SystemStatusNotifier extends StateNotifier<SystemStatus> {
     _initMonitoring();
   }
 
+  // ---- Control del chequeo de red ----
+  // Con la SIM suspendida los datos quedan "conectados" pero sin respuesta y las
+  // búsquedas DNS se cuelgan. Para no acumularlas:
+  //  - el chequeo de internet se hace cada 30 s;
+  //  - flag _internetCheckInFlight: si al cumplirse los 30 s el chequeo anterior
+  //    sigue en curso, no se envía otro;
+  //  - además DnsGuard (interceptor de Dio) no lanza una búsqueda DNS nueva
+  //    mientras la anterior al mismo servidor no haya terminado de verdad.
+  static const _pingTimeout = Duration(seconds: 3);
+  static const _pingInterval = Duration(seconds: 30);
+  bool _isCheckingStatus = false;
+  bool _internetCheckInFlight = false;
+  DateTime _lastPingStartAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _lastOnline = false;
+  bool _hasNetwork = true;
+  bool _hasLocalNetwork = false;
+  DateTime _nextCameraCheckAt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool _lastCameraConnected = false;
+
   void _initMonitoring() {
     // Escuchar cambios de red nativos
     Connectivity().onConnectivityChanged.listen((List<ConnectivityResult> results) {
-      final isConnected = results.isNotEmpty && results.first != ConnectivityResult.none;
-      if (isConnected) {
-        // Doble validación haciendo ping
-        _checkInternetPing();
-      } else {
+      _applyConnectivity(results);
+      if (_hasNetwork) {
+        // Volvió la red: chequear ya (el flag evita encolar si hay uno en curso)
+        _lastPingStartAt = DateTime.fromMillisecondsSinceEpoch(0);
+        _checkAllStatuses();
+      } else if (mounted) {
+        _setOnline(false, 'sin red');
         state = state.copyWith(isInternetConnected: false);
       }
     });
+    Connectivity().checkConnectivity().then(_applyConnectivity).catchError((_) {});
 
     // Validar inicialmente
     _checkAllStatuses();
 
-    // Loop de validación cada 5 segundos
+    // Loop cada 5 s para impresora y pendientes; internet solo cada 30 s
     _timer = Timer.periodic(const Duration(seconds: 5), (_) {
       _checkAllStatuses();
     });
   }
 
-  Future<void> _checkAllStatuses() async {
-    final isOnline = await _checkInternetPing();
-    final isPrinterConnected = await _checkPrinter();
-    await _onPrinterStatus(isPrinterConnected);
-    final isPmrConnected = await _checkPmr();
-    final isCameraConnected = await _checkCameraPing();
-    final pendingCount = await _checkPendingTransactions();
+  void _applyConnectivity(List<ConnectivityResult> results) {
+    _hasNetwork = results.isNotEmpty &&
+        !results.every((r) => r == ConnectivityResult.none);
+    _hasLocalNetwork = results.contains(ConnectivityResult.ethernet) ||
+        results.contains(ConnectivityResult.wifi);
+  }
 
-    if (isOnline) {
+  Future<void> _checkAllStatuses() async {
+    if (_isCheckingStatus) return; // no acumular ciclos si uno se demora
+    _isCheckingStatus = true;
+    try {
+      // 1. Lo local primero: la impresora no depende de la red
+      final isPrinterConnected = await _checkPrinter();
+      await _onPrinterStatus(isPrinterConnected);
+      final isPmrConnected = await _checkPmr();
+      final pendingCount = await _checkPendingTransactions();
+      if (mounted) {
+        state = state.copyWith(
+          isPrinterConnected: isPrinterConnected,
+          isPmrConnected: isPmrConnected,
+          pendingTransactions: pendingCount,
+        );
+      }
+
+      // 2. Red: cada 30 s y solo si el chequeo anterior ya terminó
       final now = DateTime.now();
-      if (_lastConfigSync == null || now.difference(_lastConfigSync!).inMinutes >= 5) {
-        _lastConfigSync = now;
-        try {
-          await _initService.initializePOS();
-        } catch (e) {
-          // Ignorar silenciosamente errores de red en background
+      bool isOnline = _lastOnline;
+      if (!_hasNetwork) {
+        isOnline = false;
+      } else if (now.difference(_lastPingStartAt) >= _pingInterval) {
+        isOnline = await _checkInternetPing();
+      }
+
+      if (isOnline) {
+        if (_lastConfigSync == null || now.difference(_lastConfigSync!).inMinutes >= 5) {
+          _lastConfigSync = now;
+          try {
+            await _initService.initializePOS();
+          } catch (e) {
+            // Ignorar silenciosamente errores de red en background
+          }
         }
       }
-    }
 
-    // Actualizamos el estado de la UI una sola vez para evitar 5 rebuilds consecutivos
-    // que estaban causando lentitud extrema en la app cada 5 segundos.
-    if (mounted) {
-      state = state.copyWith(
-        isInternetConnected: isOnline,
-        isPrinterConnected: isPrinterConnected,
-        isPmrConnected: isPmrConnected,
-        isCameraConnected: isCameraConnected,
-        pendingTransactions: pendingCount,
-      );
+      final isCameraConnected = await _checkCameraPing();
+
+      if (mounted) {
+        state = state.copyWith(
+          isInternetConnected: isOnline,
+          isCameraConnected: isCameraConnected,
+        );
+      }
+    } finally {
+      _isCheckingStatus = false;
     }
   }
 
+  void _setOnline(bool online, String detail) {
+    if (online != _lastOnline) {
+      PrintLogHelper.logNetworkEvent(online, detail);
+    }
+    _lastOnline = online;
+  }
+
   Future<bool> _checkInternetPing() async {
+    // Flag: si el chequeo anterior sigue en curso no se envía otro
+    if (_internetCheckInFlight) return _lastOnline;
+    _internetCheckInFlight = true;
+    _lastPingStartAt = DateTime.now();
     try {
-      final response = await _dio.get('/user', options: Options(
-        sendTimeout: const Duration(seconds: 3),
-        receiveTimeout: const Duration(seconds: 3),
-      ));
-      
+      return await _doInternetPing();
+    } finally {
+      _internetCheckInFlight = false;
+    }
+  }
+
+  Future<bool> _doInternetPing() async {
+    try {
+      final request = Options(
+        method: 'GET',
+        sendTimeout: _pingTimeout,
+        receiveTimeout: _pingTimeout,
+      ).compose(_dio.options, '/user');
+      request.connectTimeout = _pingTimeout;
+      final response = await _dio.fetch(request);
+
       // Detección de Captive Portal: SIM card interceptó y devolvió HTML con 200 OK
       final contentType = response.headers.value('content-type') ?? '';
-      if (contentType.contains('text/html') || 
+      if (contentType.contains('text/html') ||
          (response.data is String && (response.data as String).toLowerCase().contains('<html'))) {
+        _setOnline(false, 'portal de la operadora');
         return false;
       }
-      
+
       final isOnline = (response.statusCode ?? 0) < 500;
+      _setOnline(isOnline, 'HTTP ${response.statusCode}');
       if (isOnline) {
         _syncService.syncPendingData();
       }
@@ -116,17 +186,25 @@ class SystemStatusNotifier extends StateNotifier<SystemStatus> {
       if (e is DioException && e.response != null) {
         // Redirección de la SIM o HTML inyectado como error
         final contentType = e.response?.headers.value('content-type') ?? '';
-        final isHtml = contentType.contains('text/html') || 
+        final isHtml = contentType.contains('text/html') ||
                        (e.response?.data is String && (e.response?.data as String).toLowerCase().contains('<html'));
-                       
-        if (e.response?.statusCode == 302 || isHtml) {
+        final code = e.response?.statusCode ?? 0;
+
+        if (code == 302 || isHtml) {
+          _setOnline(false, 'portal de la operadora');
           return false; // Es la SIM bloqueando, no hay internet real
         }
-        
+        if (code >= 500) {
+          _setOnline(false, 'HTTP $code');
+          return false; // Servidor con error: no intentar sincronizar
+        }
+
         // Si es 401, 404, 422, etc, el servidor Laravel respondió, por lo que SÍ hay internet
+        _setOnline(true, 'HTTP $code');
         _syncService.syncPendingData();
         return true;
       }
+      _setOnline(false, e is DioException ? e.type.name : 'error');
       return false;
     }
   }
@@ -196,18 +274,25 @@ class SystemStatusNotifier extends StateNotifier<SystemStatus> {
   }
 
   Future<bool> _checkCameraPing() async {
+    // La cámara está en la red local: sin WiFi/Ethernet la petición saldría por
+    // los datos 4G (tráfico inútil, y sin respuesta si la SIM está suspendida)
+    if (!_hasLocalNetwork) return false;
+    final now = DateTime.now();
+    if (now.isBefore(_nextCameraCheckAt)) return _lastCameraConnected;
+    _nextCameraCheckAt = now.add(const Duration(seconds: 30));
     try {
-      final response = await _dio.get(
-        'http://192.168.1.101', // IP placeholder
-        options: Options(
-          sendTimeout: const Duration(seconds: 2),
-          receiveTimeout: const Duration(seconds: 2),
-        ),
-      );
-      return (response.statusCode ?? 0) < 500;
+      final request = Options(
+        method: 'GET',
+        sendTimeout: const Duration(seconds: 2),
+        receiveTimeout: const Duration(seconds: 2),
+      ).compose(_dio.options, 'http://192.168.1.101'); // IP placeholder
+      request.connectTimeout = const Duration(seconds: 2);
+      final response = await _dio.fetch(request);
+      _lastCameraConnected = (response.statusCode ?? 0) < 500;
     } catch (_) {
-      return false;
+      _lastCameraConnected = false;
     }
+    return _lastCameraConnected;
   }
 
   Future<int> _checkPendingTransactions() async {

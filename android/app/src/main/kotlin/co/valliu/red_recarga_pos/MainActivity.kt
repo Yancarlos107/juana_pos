@@ -67,10 +67,26 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    // Evita dos envíos USB simultáneos (venta + reimpresión) peleando por la interfaz
+    private val usbBusy = java.util.concurrent.atomic.AtomicBoolean(false)
+    // Si el diálogo de permiso no aparece (modo kiosco) no se espera indefinidamente
+    private val PERMISSION_TIMEOUT_MS = 15000L
+
     private val logFile by lazy { File(filesDir, "epson_log.txt") }
+    private val LOG_MAX_BYTES = 512 * 1024L
+    @Synchronized
     private fun log(msg: String) {
-        val ts = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()).format(Date())
-        logFile.appendText("[$ts] $msg\n")
+        try {
+            // El log ya no se borra en cada impresión: se conserva el historial y
+            // solo se recorta cuando supera el tamaño máximo
+            if (logFile.exists() && logFile.length() > LOG_MAX_BYTES) {
+                val text = logFile.readText()
+                logFile.writeText(text.substring(text.length / 2))
+            }
+            val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.getDefault()).format(Date())
+            logFile.appendText("[$ts] $msg\n")
+        } catch (_: Exception) {
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -268,8 +284,19 @@ class MainActivity : FlutterActivity() {
     // -------------------------------------------------------------------------
 
     private fun printViaUsbDirect(bytes: ByteArray, result: MethodChannel.Result) {
-        logFile.writeText("")
-        log("printViaUsbDirect: ${bytes.size} bytes")
+        log("==== printViaUsbDirect: ${bytes.size} bytes")
+
+        if (!usbBusy.compareAndSet(false, true)) {
+            log("ERROR: ya hay una impresión en curso, se rechaza esta")
+            result.error("BUSY", "Hay otra impresión en curso", null)
+            return
+        }
+        // Libera el candado y responde a Flutter una sola vez, en el hilo principal
+        val main = Handler(Looper.getMainLooper())
+        val finish: (() -> Unit) -> Unit = { reply ->
+            usbBusy.set(false)
+            main.post(reply)
+        }
 
         val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         val device = findEpsonDevice(usbManager)
@@ -279,16 +306,24 @@ class MainActivity : FlutterActivity() {
             val allDevices = usbManager.deviceList.values
                 .joinToString { "VID=${it.vendorId} PID=${it.productId}" }
             log("Dispositivos USB encontrados: $allDevices")
-            result.error("NO_DEVICE", "No se encontró impresora Epson USB conectada", null)
+            finish { result.error("NO_DEVICE", "No se encontró impresora Epson USB conectada", null) }
             return
         }
 
         log("Dispositivo encontrado: VID=${device.vendorId} PID=${device.productId} name=${device.deviceName}")
 
         if (!usbManager.hasPermission(device)) {
-            log("Sin permiso USB, solicitando y esperando respuesta...")
+            if (pendingPrintResult != null) {
+                log("ERROR: ya hay una solicitud de permiso USB pendiente")
+                finish { result.error("NO_PERMISSION", "Permiso USB pendiente", null) }
+                return
+            }
+            log("Sin permiso USB, solicitando (espera máx ${PERMISSION_TIMEOUT_MS / 1000}s)...")
             pendingPrintBytes = bytes
             pendingPrintResult = result
+            // El candado se libera mientras se espera el permiso; el receiver
+            // vuelve a llamar a printViaUsbDirect al concederse
+            usbBusy.set(false)
             val pi = PendingIntent.getBroadcast(
                 this, 0, Intent(ACTION_USB_PERM),
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S)
@@ -297,78 +332,84 @@ class MainActivity : FlutterActivity() {
                     PendingIntent.FLAG_UPDATE_CURRENT
             )
             usbManager.requestPermission(device, pi)
-            // No retornamos result.error aquí, esperamos a que el BroadcastReceiver lo maneje
+            main.postDelayed({
+                synchronized(usbReceiver) {
+                    if (pendingPrintResult === result) {
+                        log("ERROR: sin respuesta al permiso USB tras ${PERMISSION_TIMEOUT_MS / 1000}s")
+                        pendingPrintBytes = null
+                        pendingPrintResult = null
+                        result.error("NO_PERMISSION", "Sin respuesta al permiso USB", null)
+                    }
+                }
+            }, PERMISSION_TIMEOUT_MS)
             return
         }
 
         Thread {
             try {
-                val connection = usbManager.openDevice(device)
-                    ?: throw Exception("openDevice() retornó null — verifica el permiso USB")
-
-                log("Conexión USB abierta. Interfaces: ${device.interfaceCount}")
-
+                // Un reintento solo si falla ANTES de enviar datos (abrir/reclamar la
+                // interfaz). Si ya se enviaron bytes no se reintenta, para no duplicar
+                // el tiquete cuando la impresora sí lo recibió.
                 var transferred = -1
-                var activeIface: android.hardware.usb.UsbInterface? = null
-                
-                /*
-                // INTENTO DE FIX (Retirado temporalmente por inestabilidad)
-                try {
-                    outer@ for (i in 0 until device.interfaceCount) {
-                        ...
-                    }
-                } finally {
-                    if (activeIface != null) {
-                        connection.releaseInterface(activeIface)
-                    }
-                    connection.close()
-                    log("Conexión USB cerrada y limpiada correctamente en el bloque finally.")
-                }
-                */
+                var sent = false
+                for (attempt in 1..2) {
+                    val connection = usbManager.openDevice(device)
+                    if (connection == null) {
+                        log("Intento $attempt: openDevice() retornó null")
+                    } else {
+                        log("Intento $attempt: conexión USB abierta. Interfaces: ${device.interfaceCount}")
+                        outer@ for (i in 0 until device.interfaceCount) {
+                            val iface = device.getInterface(i)
+                            log("  Interfaz $i: clase=${iface.interfaceClass} endpoints=${iface.endpointCount}")
 
-                // Lógica original de transferencia (Sin el bloque finally estricto)
-                outer@ for (i in 0 until device.interfaceCount) {
-                    val iface = device.getInterface(i)
-                    log("  Interfaz $i: clase=${iface.interfaceClass} endpoints=${iface.endpointCount}")
+                            if (!connection.claimInterface(iface, true)) {
+                                log("  -> claimInterface($i) falló, saltando")
+                                continue
+                            }
 
-                    if (!connection.claimInterface(iface, true)) {
-                        log("  -> claimInterface($i) falló, saltando")
-                        continue
-                    }
-                    
-                    for (j in 0 until iface.endpointCount) {
-                        val ep = iface.getEndpoint(j)
-                        log("    Endpoint $j: tipo=${ep.type} dir=${ep.direction}")
+                            for (j in 0 until iface.endpointCount) {
+                                val ep = iface.getEndpoint(j)
+                                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
+                                    ep.direction == UsbConstants.USB_DIR_OUT) {
 
-                        if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
-                            ep.direction == UsbConstants.USB_DIR_OUT) {
-
-                            log("    -> Endpoint bulk OUT encontrado. Enviando ${bytes.size} bytes...")
-                            transferred = connection.bulkTransfer(ep, bytes, bytes.size, 8000)
-                            log("    -> bulkTransfer resultado: $transferred")
+                                    log("    -> Endpoint bulk OUT $j. Enviando ${bytes.size} bytes...")
+                                    val t0 = SystemClock.elapsedRealtime()
+                                    sent = true
+                                    transferred = connection.bulkTransfer(ep, bytes, bytes.size, 8000)
+                                    log("    -> bulkTransfer resultado: $transferred en ${SystemClock.elapsedRealtime() - t0} ms")
+                                    connection.releaseInterface(iface)
+                                    break@outer
+                                }
+                            }
                             connection.releaseInterface(iface)
-                            break@outer
                         }
+                        connection.close()
                     }
-                    connection.releaseInterface(iface)
+                    if (sent) break
+                    Thread.sleep(500)
                 }
 
-                connection.close()
-
-                if (transferred >= 0) {
-                    log("EXITO: $transferred bytes transferidos")
-                    Handler(Looper.getMainLooper()).post { result.success(true) }
-                } else {
-                    log("ERROR: bulkTransfer retornó $transferred (no se encontró endpoint bulk OUT o falló)")
-                    Handler(Looper.getMainLooper()).post {
-                        result.error("TRANSFER_FAILED", "No se pudo enviar datos a la impresora (resultado: $transferred)", null)
+                when {
+                    transferred == bytes.size -> {
+                        log("EXITO: $transferred bytes transferidos")
+                        finish { result.success(true) }
+                    }
+                    !sent -> {
+                        log("ERROR: no se pudo abrir la impresora ni encontrar endpoint bulk OUT")
+                        finish { result.error("OPEN_FAILED", "No se pudo abrir la impresora USB", null) }
+                    }
+                    else -> {
+                        // -1 (timeout/fallo) o envío parcial: el tiquete pudo salir
+                        // incompleto o incluso completo; no se reintenta
+                        log("ERROR: bulkTransfer envió $transferred de ${bytes.size} bytes")
+                        finish {
+                            result.error("TRANSFER_FAILED", "Envío incompleto a la impresora ($transferred de ${bytes.size} bytes)", null)
+                        }
                     }
                 }
             } catch (e: Exception) {
                 log("EXCEPCION: ${e.javaClass.name}: ${e.message}")
-                Handler(Looper.getMainLooper()).post {
-                    result.error("USB_ERROR", "${e.javaClass.simpleName}: ${e.message}", null)
-                }
+                finish { result.error("USB_ERROR", "${e.javaClass.simpleName}: ${e.message}", null) }
             }
         }.start()
     }
