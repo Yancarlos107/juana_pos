@@ -68,7 +68,10 @@ class SalesService {
       if (e.response?.statusCode == 401) {
         throw Exception('Sesión expirada. Inicie sesión nuevamente.');
       }
-      throw Exception('Error al obtener las tarifas disponibles.');
+      final code = e.response?.statusCode;
+      throw Exception(code == null
+          ? 'Sin conexión con el servidor.'
+          : 'El servidor no entregó las tarifas (HTTP $code).');
     }
   }
 

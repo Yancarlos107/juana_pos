@@ -125,7 +125,20 @@ class ProductsNotifier extends StateNotifier<ProductsState> {
 
   ProductsNotifier(this._salesService) : super(const ProductsState());
 
+  static const _retryInterval = Duration(seconds: 10);
+  DateTime _lastFetchAt = DateTime.fromMillisecondsSinceEpoch(0);
+
+  /// Reintenta la carga si falló y no hay tarifas en pantalla. Se invoca en
+  /// cada tick del monitor; como máximo un intento cada [_retryInterval].
+  Future<void> retryIfMissing() async {
+    if (state.status != ProductsStatus.error || state.products.isNotEmpty) return;
+    if (DateTime.now().difference(_lastFetchAt).abs() < _retryInterval) return;
+    await fetchProducts();
+  }
+
   Future<void> fetchProducts() async {
+    _lastFetchAt = DateTime.now();
+    String apiError = '';
     state = state.copyWith(status: ProductsStatus.loading, errorMessage: null);
 
     // 1. Intentar cargar desde la API (API-first)
@@ -151,8 +164,12 @@ class ProductsNotifier extends StateNotifier<ProductsState> {
 
       state = state.copyWith(status: ProductsStatus.loaded, products: apiProducts);
       return;
-    } catch (_) {
-      // Si falla la red, caemos al caché local
+    } catch (e) {
+      // Si falla la API, caemos al caché local
+      print('DEBUG: Error cargando tarifas de la API: $e');
+      apiError = e is Exception
+          ? e.toString().replaceFirst('Exception: ', '')
+          : 'Error al leer las tarifas.';
     }
 
     // 3. Fallback: leer desde SQLite (modo offline)
@@ -163,7 +180,7 @@ class ProductsNotifier extends StateNotifier<ProductsState> {
       if (results.isEmpty) {
         state = state.copyWith(
           status: ProductsStatus.error,
-          errorMessage: 'Sin conexión y sin tarifas en caché. Conéctese al menos una vez.',
+          errorMessage: '$apiError No hay tarifas guardadas en este equipo.',
         );
         return;
       }

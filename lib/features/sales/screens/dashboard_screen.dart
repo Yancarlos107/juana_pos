@@ -452,6 +452,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     // actualiza en el siguiente tick en vez de quedar congelado hasta reingresar.
     ref.listen(systemStatusProvider, (prev, next) {
       _refreshPosName();
+      // Si las tarifas no cargaron al entrar, reintentar cuando haya internet
+      if (next.isInternetConnected) {
+        ref.read(productsProvider.notifier).retryIfMissing();
+      }
     });
 
     return Scaffold(

@@ -71,7 +71,7 @@ class AuthInterceptor extends Interceptor {
 
     // Sin internet real las búsquedas DNS se cuelgan y se acumulan, ocupando los
     // hilos de E/S que también usan los archivos. Una sola búsqueda por servidor
-    // a la vez: si hay una pendiente, la petición falla de inmediato.
+    // a la vez: las peticiones simultáneas la comparten; si está colgada, fallan.
     try {
       await DnsGuard.resolve(options.uri.host);
     } catch (e) {
