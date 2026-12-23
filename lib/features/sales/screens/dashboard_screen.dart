@@ -245,8 +245,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             final cashierName = ref.read(authProvider).user?.name ?? 'Operador';
             final cashierCode = (ref.read(authProvider).user?.email ?? '01').split('@').first;
 
-            // Un solo intento (sin reintentos que puedan duplicar el tiquete)
-            final printResult = await ref.read(printerServiceProvider).printTicket(
+            // Igual que hasta la 1.12.6: si falla, otro intento a los 1,5 s
+            bool? printResult = await ref.read(printerServiceProvider).printTicket(
                   transactionId: serialNumber,
                   amount: product.value,
                   qrData: result.qrCode,
@@ -258,10 +258,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 );
 
             if (printResult != true) {
-              // Si la impresora falla, no se insiste con el resto del carrito
-              // (cada fallo puede tardar varios segundos): las ventas quedan
-              // registradas y se imprimen desde Recaudo
-              printingEnabled = false;
+              await Future.delayed(const Duration(milliseconds: 1500));
+              printResult = await ref.read(printerServiceProvider).printTicket(
+                    transactionId: serialNumber,
+                    amount: product.value,
+                    qrData: result.qrCode,
+                    cashierName: cashierName,
+                    cashierCode: cashierCode,
+                    posLocationId: posLocationId,
+                    branchName: branchName,
+                    productName: '${product.productName}$pmrLabel',
+                  );
+            }
+
+            if (printResult != true) {
+              // Falló también el reintento: se sigue con el resto del carrito
+              // (como hasta la 1.12.6) y se avisa al final
               failedPrints++;
             }
 

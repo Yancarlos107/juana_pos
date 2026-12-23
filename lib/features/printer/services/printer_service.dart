@@ -272,11 +272,9 @@ class PrinterService {
     bool isReprint = false,
     dynamic context,
   }) async {
-    // Un solo intento: reintentar después de un envío fallido puede duplicar el
-    // tiquete si la impresora sí lo recibió. Los reintentos seguros (antes de
-    // enviar datos) los hace el lado nativo; si falla, se reimprime desde Recaudo.
+    // Igual que hasta la 1.12.6: si falla, un reintento a los 500 ms
     final sw = Stopwatch()..start();
-    final success = await _printTicketInternal(
+    bool? success = await _printTicketInternal(
       transactionId: transactionId,
       amount: amount,
       qrData: qrData,
@@ -288,6 +286,21 @@ class PrinterService {
       isReprint: isReprint,
       context: context,
     );
+    if (success == false) {
+      await Future.delayed(const Duration(milliseconds: 500));
+      success = await _printTicketInternal(
+        transactionId: transactionId,
+        amount: amount,
+        qrData: qrData,
+        cashierName: cashierName,
+        cashierCode: cashierCode,
+        posLocationId: posLocationId,
+        branchName: branchName,
+        productName: productName,
+        isReprint: isReprint,
+        context: context,
+      );
+    }
     await PrintLogHelper.logPrintAttempt(
         transactionId, success, sw.elapsedMilliseconds,
         isReprint: isReprint);

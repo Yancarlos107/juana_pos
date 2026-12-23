@@ -390,7 +390,15 @@ class MainActivity : FlutterActivity() {
                 }
 
                 when {
-                    transferred == bytes.size -> {
+                    // Mismo criterio que hasta la 1.12.6 (probado en producción):
+                    // cualquier resultado >= 0 es éxito. En estos equipos el
+                    // tiquete sale completo aunque bulkTransfer a veces reporte
+                    // menos bytes; exigir el total marcaba error en tiquetes
+                    // que sí se imprimieron.
+                    sent && transferred >= 0 -> {
+                        if (transferred != bytes.size) {
+                            log("AVISO: bulkTransfer reportó $transferred de ${bytes.size} bytes (se toma como éxito)")
+                        }
                         log("EXITO: $transferred bytes transferidos")
                         finish { result.success(true) }
                     }
@@ -399,11 +407,10 @@ class MainActivity : FlutterActivity() {
                         finish { result.error("OPEN_FAILED", "No se pudo abrir la impresora USB", null) }
                     }
                     else -> {
-                        // -1 (timeout/fallo) o envío parcial: el tiquete pudo salir
-                        // incompleto o incluso completo; no se reintenta
-                        log("ERROR: bulkTransfer envió $transferred de ${bytes.size} bytes")
+                        // -1: la impresora no aceptó los datos
+                        log("ERROR: bulkTransfer retornó $transferred")
                         finish {
-                            result.error("TRANSFER_FAILED", "Envío incompleto a la impresora ($transferred de ${bytes.size} bytes)", null)
+                            result.error("TRANSFER_FAILED", "No se pudo enviar datos a la impresora (resultado: $transferred)", null)
                         }
                     }
                 }
